@@ -64,20 +64,29 @@ def _require_gateway() -> str:
     return url
 
 
-def _http_get(url: str, accept: str = "application/vnd.github+json") -> tuple[int, bytes]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "Accept": accept,
-            "User-Agent": "ci-doctor-agent/2.0",
-        },
-        method="GET",
-    )
+def _http_request(
+    method: str,
+    url: str,
+    accept: str = "application/vnd.github+json",
+    data: bytes | None = None,
+    content_type: str | None = None,
+) -> tuple[int, bytes]:
+    headers = {
+        "Accept": accept,
+        "User-Agent": "ci-doctor-agent/2.1",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
         with _OPENER.open(req, timeout=TIMEOUT_SECONDS) as resp:
             return resp.status, resp.read()
     except urllib.error.HTTPError as exc:
         return exc.code, exc.read()
+
+
+def _http_get(url: str, accept: str = "application/vnd.github+json") -> tuple[int, bytes]:
+    return _http_request("GET", url, accept=accept)
 
 
 def github_get_json(path: str) -> Any:
@@ -89,6 +98,19 @@ def github_get_json(path: str) -> Any:
             f"GitHub API error {status} untuk {path}: {body.decode('utf-8', 'replace')[:300]}"
         )
     return json.loads(body.decode("utf-8"))
+
+
+def github_write_json(method: str, path: str, payload: dict[str, Any]) -> Any:
+    """Dipakai HANYA oleh subcommand opt-in `propose-fix`."""
+    base = _require_gateway()
+    url = f"{base}/{path.lstrip('/')}"
+    raw = json.dumps(payload).encode("utf-8")
+    status, body = _http_request(method, url, data=raw, content_type="application/json")
+    if status >= 400:
+        raise RuntimeError(
+            f"GitHub API error {status} untuk {method} {path}: {body.decode('utf-8', 'replace')[:300]}"
+        )
+    return json.loads(body.decode("utf-8")) if body else {}
 
 
 def get_job_annotations(repo: str, job_id: int) -> list[str]:
@@ -113,19 +135,32 @@ def get_job_logs(repo: str, job_id: int) -> str:
     return body.decode("utf-8", errors="replace")
 
 
-def get_workflow_file(repo: str, workflow_path: str, ref: str) -> str:
+def get_workflow_file(repo: str, workflow_path: str, ref: str) -> tuple[str, str]:
     if not workflow_path:
-        return ""
+        return "", ""
     encoded_path = urllib.parse.quote(workflow_path, safe="/")
     encoded_ref = urllib.parse.quote(ref, safe="")
     try:
         data = github_get_json(f"repos/{repo}/contents/{encoded_path}?ref={encoded_ref}")
     except RuntimeError:
-        return ""
+        return "", ""
     content = data.get("content") or ""
     if not content:
-        return ""
-    return base64.b64decode(content).decode("utf-8", errors="replace")
+        return "", ""
+    return base64.b64decode(content).decode("utf-8", errors="replace"), str(data.get("sha") or "")
+
+
+def apply_runner_group_patch(workflow_yaml: str, group_name: str) -> tuple[str, int]:
+    """Hapus baris `group: <group_name>` dari YAML workflow."""
+    target_re = re.compile(rf"^\s*group:\s*['\"]?{re.escape(group_name)}['\"]?\s*$")
+    new_lines: list[str] = []
+    removed = 0
+    for line in workflow_yaml.splitlines():
+        if target_re.match(line):
+            removed += 1
+            continue
+        new_lines.append(line)
+    return "\n".join(new_lines) + ("\n" if workflow_yaml.endswith("\n") else ""), removed
 
 
 def now_utc_iso() -> str:
@@ -346,7 +381,7 @@ def inspect_repo(repo: str) -> dict[str, Any]:
         error_items.append({"job": "run", "message": fallback})
         error_tuples.append(("run", fallback))
 
-    workflow_yaml = get_workflow_file(repo, workflow_path, run.get("head_sha") or "HEAD")
+    workflow_yaml, _ = get_workflow_file(repo, workflow_path, run.get("head_sha") or "HEAD")
     short_reason, explanation, fix = diagnose(run, failed_jobs, skipped_jobs, error_tuples, workflow_yaml)
 
     return {
@@ -420,17 +455,18 @@ def load_repos(config_path: Path) -> list[str]:
 
 def load_state(state_path: Path) -> dict[str, Any]:
     if not state_path.exists():
-        return {"seen_failures": {}, "repos": {}, "last_watch_at": None}
+        return {"seen_failures": {}, "repos": {}, "history": {}, "last_watch_at": None}
     try:
         data = json.loads(state_path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
             data.setdefault("seen_failures", {})
             data.setdefault("repos", {})
+            data.setdefault("history", {})
             data.setdefault("last_watch_at", None)
             return data
     except (OSError, json.JSONDecodeError):
         pass
-    return {"seen_failures": {}, "repos": {}, "last_watch_at": None}
+    return {"seen_failures": {}, "repos": {}, "history": {}, "last_watch_at": None}
 
 
 def save_state(state_path: Path, state: dict[str, Any]) -> None:
@@ -462,6 +498,21 @@ def run_watch_cycle(repos: list[str], state_path: Path) -> list[dict[str, Any]]:
         if result["status"] == "failure":
             run_id = int(result["run_id"])
             repo_seen = [int(x) for x in seen.get(repo, [])]
+            history_list = state.setdefault("history", {}).setdefault(repo, [])
+            if not any(int(h.get("run_id", 0)) == run_id for h in history_list):
+                history_list.insert(
+                    0,
+                    {
+                        "run_id": run_id,
+                        "run_number": result.get("run_number"),
+                        "workflow_name": result.get("workflow_name"),
+                        "failed_at": result.get("failed_at"),
+                        "duration": result.get("duration"),
+                        "short_reason": result.get("short_reason"),
+                        "html_url": result.get("html_url"),
+                    },
+                )
+                state["history"][repo] = history_list[:10]
             if run_id not in repo_seen:
                 repo_seen.append(run_id)
                 seen[repo] = repo_seen[-50:]
@@ -518,6 +569,9 @@ def build_digest_text(repos: list[str], state: dict[str, Any]) -> str:
 
 def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
     last_watch = format_timestamp(state.get("last_watch_at")) if state.get("last_watch_at") else "Belum pernah dicek"
+    history_map: dict[str, list[dict[str, Any]]] = state.get("history") or {}
+    ok_total = 0
+    fail_total = 0
     cards: list[str] = []
 
     for repo in repos:
@@ -526,7 +580,7 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
         if not info:
             cards.append(
                 f"""
-                <section class="card">
+                <section class="card card-unknown">
                   <div class="card-head">
                     <h2>{esc_repo}</h2>
                     <span class="badge unknown">BELUM DICEK</span>
@@ -540,15 +594,18 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
         checked = html.escape(format_timestamp(info.get("checked_at")))
         status = info.get("status")
         if status == "ok":
+            ok_total += 1
             cards.append(
                 f"""
-                <section class="card">
+                <section class="card card-ok">
                   <div class="card-head">
-                    <h2>{esc_repo}</h2>
+                    <div>
+                      <h2>{esc_repo}</h2>
+                      <div class="sub">Semua workflow berjalan lancar</div>
+                    </div>
                     <span class="badge ok">AMAN</span>
                   </div>
                   <p class="meta">Terakhir dicek: {checked}</p>
-                  <p class="explanation">CI aman! Tidak ada workflow run yang gagal.</p>
                 </section>
                 """
             )
@@ -556,7 +613,7 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
             err_msg = html.escape(info.get("error", "Unknown error"))
             cards.append(
                 f"""
-                <section class="card">
+                <section class="card card-unknown">
                   <div class="card-head">
                     <h2>{esc_repo}</h2>
                     <span class="badge unknown">ERROR</span>
@@ -567,6 +624,7 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                 """
             )
         else:
+            fail_total += 1
             wf = html.escape(str(info.get("workflow_name", "-")))
             wf_path = html.escape(str(info.get("workflow_path", "-")))
             run_num = html.escape(str(info.get("run_number", "-")))
@@ -585,7 +643,33 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
             job_line = f"{failed_jobs} gagal"
             if skipped_jobs:
                 job_line += f" &middot; {skipped_jobs} skipped"
-            link_html = f'<a href="{link}" target="_blank" rel="noopener">Lihat run di GitHub &rarr;</a>' if link else ""
+            link_html = f'<a href="{link}" target="_blank" rel="noopener">Lihat di GitHub &rarr;</a>' if link else ""
+
+            repo_history = history_map.get(repo) or []
+            if repo_history:
+                hist_rows = "".join(
+                    f"<tr>"
+                    f"<td>#{html.escape(str(h.get('run_number', '-')))}</td>"
+                    f"<td>{html.escape(str(h.get('workflow_name', '-')))}</td>"
+                    f"<td>{html.escape(str(h.get('failed_at', '-')))}</td>"
+                    f"<td>{html.escape(str(h.get('duration', '-')))}</td>"
+                    f"<td>{html.escape(str(h.get('short_reason', '-')))}</td>"
+                    f"</tr>"
+                    for h in repo_history[:5]
+                )
+                history_html = f"""
+                  <div class="block">
+                    <h3>Riwayat Singkat Kegagalan</h3>
+                    <div class="table-wrap">
+                      <table>
+                        <thead><tr><th>Run</th><th>Workflow</th><th>Waktu</th><th>Durasi</th><th>Penyebab</th></tr></thead>
+                        <tbody>{hist_rows}</tbody>
+                      </table>
+                    </div>
+                  </div>
+                """
+            else:
+                history_html = ""
 
             cards.append(
                 f"""
@@ -597,19 +681,21 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                     </div>
                     <span class="badge fail">GAGAL</span>
                   </div>
+                  <div class="reason-banner">{reason}</div>
                   <p class="meta">Gagal: {failed_at} &middot; Dicek: {checked} &middot; Job: {job_line} {link_html}</p>
                   <div class="block">
-                    <h3>Error Kunci &mdash; {reason}</h3>
+                    <h3>Error Kunci</h3>
                     <ul class="errors">{err_html}</ul>
                   </div>
                   <div class="block">
-                    <h3>Penyebab</h3>
+                    <h3>Penjelasan</h3>
                     <p class="explanation">{explanation}</p>
                   </div>
                   <div class="block">
                     <h3>Usulan Fix <span class="readonly">read-only</span></h3>
                     <pre><code>{fix}</code></pre>
                   </div>
+                  {history_html}
                 </section>
                 """
             )
@@ -625,11 +711,11 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
   <title>CI Doctor — Status Dashboard</title>
   <style>
     :root {{
-      --bg: #0f172a;
+      --bg: #0b1120;
       --surface: #111827;
       --card: #1e293b;
       --border: #334155;
-      --text: #f1f5f9;
+      --text: #f8fafc;
       --muted: #94a3b8;
       --ok: #22c55e;
       --fail: #ef4444;
@@ -645,27 +731,27 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
       line-height: 1.55;
     }}
     .wrap {{
-      max-width: 920px;
+      max-width: 960px;
       margin: 0 auto;
-      padding: 32px 20px 48px;
+      padding: 28px 20px 48px;
     }}
     header {{
       display: flex;
       justify-content: space-between;
-      align-items: flex-end;
+      align-items: center;
       flex-wrap: wrap;
       gap: 12px;
       border-bottom: 1px solid var(--border);
       padding-bottom: 16px;
-      margin-bottom: 24px;
+      margin-bottom: 20px;
     }}
     header h1 {{
       margin: 0;
-      font-size: 1.75rem;
+      font-size: 1.9rem;
       letter-spacing: -0.02em;
     }}
     header .tagline {{
-      margin: 4px 0 0;
+      margin: 2px 0 0;
       color: var(--muted);
       font-size: 0.92rem;
     }}
@@ -674,49 +760,86 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
       color: var(--muted);
       background: var(--surface);
       border: 1px solid var(--border);
-      padding: 6px 12px;
+      padding: 7px 14px;
       border-radius: 999px;
     }}
+    .stats {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 22px;
+    }}
+    .stat {{
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }}
+    .stat .label {{
+      font-size: 0.78rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--muted);
+    }}
+    .stat .val {{
+      font-size: 1.65rem;
+      font-weight: 700;
+      margin-top: 2px;
+    }}
+    .stat .val.ok {{ color: var(--ok); }}
+    .stat .val.fail {{ color: var(--fail); }}
     .card {{
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 14px;
-      padding: 20px 22px;
+      border-radius: 16px;
+      padding: 22px 24px;
       margin-bottom: 20px;
     }}
-    .card-fail {{ border-left: 4px solid var(--fail); }}
+    .card-ok {{ border-left: 6px solid var(--ok); }}
+    .card-fail {{ border-left: 6px solid var(--fail); }}
+    .card-unknown {{ border-left: 6px solid var(--warn); }}
     .card-head {{
       display: flex;
       justify-content: space-between;
-      align-items: flex-start;
+      align-items: center;
       gap: 12px;
     }}
-    .card-head h2 {{ margin: 0; font-size: 1.25rem; }}
+    .card-head h2 {{ margin: 0; font-size: 1.35rem; }}
     .sub {{ color: var(--muted); font-size: 0.9rem; margin-top: 2px; }}
     .badge {{
-      font-size: 0.75rem;
-      font-weight: 700;
-      letter-spacing: 0.06em;
-      padding: 4px 10px;
+      font-size: 0.9rem;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      padding: 8px 18px;
       border-radius: 999px;
       white-space: nowrap;
     }}
-    .badge.ok {{ background: rgba(34, 197, 94, 0.16); color: var(--ok); border: 1px solid rgba(34, 197, 94, 0.4); }}
-    .badge.fail {{ background: rgba(239, 68, 68, 0.16); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.45); }}
-    .badge.unknown {{ background: rgba(245, 158, 11, 0.16); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.4); }}
+    .badge.ok {{ background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.5); }}
+    .badge.fail {{ background: rgba(239, 68, 68, 0.22); color: #fecaca; border: 1px solid rgba(239, 68, 68, 0.6); }}
+    .badge.unknown {{ background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.5); }}
+    .reason-banner {{
+      margin: 14px 0 6px;
+      padding: 10px 14px;
+      background: rgba(239, 68, 68, 0.12);
+      border: 1px solid rgba(239, 68, 68, 0.35);
+      border-radius: 10px;
+      color: #fee2e2;
+      font-weight: 600;
+      font-size: 1rem;
+    }}
     .meta {{
       color: var(--muted);
       font-size: 0.85rem;
-      margin: 10px 0 14px;
+      margin: 8px 0 14px;
     }}
     .meta a {{ color: var(--accent); text-decoration: none; margin-left: 6px; }}
     .meta a:hover {{ text-decoration: underline; }}
-    .block {{ margin-top: 14px; }}
+    .block {{ margin-top: 16px; }}
     .block h3 {{
       margin: 0 0 6px;
-      font-size: 0.88rem;
+      font-size: 0.82rem;
       text-transform: uppercase;
-      letter-spacing: 0.05em;
+      letter-spacing: 0.06em;
       color: var(--muted);
     }}
     .readonly {{
@@ -746,11 +869,26 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
       line-height: 1.45;
       color: #e2e8f0;
     }}
+    .table-wrap {{ overflow-x: auto; }}
+    table {{
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.84rem;
+    }}
+    th, td {{
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+    }}
+    th {{ color: var(--muted); font-weight: 600; }}
     footer {{
       margin-top: 28px;
       color: var(--muted);
       font-size: 0.82rem;
       text-align: center;
+    }}
+    @media (max-width: 600px) {{
+      .stats {{ grid-template-columns: 1fr; }}
     }}
   </style>
 </head>
@@ -763,8 +901,13 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
       </div>
       <div class="stamp">Dicek terakhir: {esc_last_watch}</div>
     </header>
+    <div class="stats">
+      <div class="stat"><div class="label">Total Repo</div><div class="val">{len(repos)}</div></div>
+      <div class="stat"><div class="label">CI Aman</div><div class="val ok">{ok_total}</div></div>
+      <div class="stat"><div class="label">CI Gagal</div><div class="val fail">{fail_total}</div></div>
+    </div>
     {cards_html}
-    <footer>Auto-refresh setiap 60 detik &middot; Data JSON: <code>/api/status</code> &middot; Read-only, tanpa token manual</footer>
+    <footer>Auto-refresh setiap 60 detik &middot; JSON: <code>/api/status</code> &middot; Read-only, tanpa token manual</footer>
   </div>
 </body>
 </html>
@@ -792,6 +935,7 @@ def make_handler(config_path: Path, state_path: Path):
                 payload = {
                     "last_watch_at": state.get("last_watch_at"),
                     "repos": {repo: state.get("repos", {}).get(repo) for repo in repos},
+                    "history": {repo: (state.get("history") or {}).get(repo, []) for repo in repos},
                 }
                 body = json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
@@ -854,6 +998,98 @@ def cmd_digest(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_propose_fix(args: argparse.Namespace) -> int:
+    """Opt-in: buat branch & PR berisi usulan fix dari diagnosa terakhir."""
+    repo = args.repo
+    if "/" not in repo:
+        print(f"Format repo tidak valid: '{repo}'. Gunakan format owner/repo.", file=sys.stderr)
+        return 2
+
+    result = inspect_repo(repo)
+    if result.get("status") != "failure":
+        print(f"Tidak ada kegagalan CI terbaru di {repo}; tidak ada PR yang dibuat.")
+        return 0
+
+    combined_errors = "\n".join(item.get("message", "") for item in (result.get("errors") or []))
+    group_match = re.search(r"Required runner group '([^']+)' not found", combined_errors)
+    if not group_match:
+        print(
+            "Diagnosa ini belum memiliki patch otomatis yang aman.\n"
+            "Silakan tinjau saran manual berikut:\n"
+            f"{result.get('fix', '')}"
+        )
+        return 1
+
+    group_name = group_match.group(1)
+    workflow_path = result.get("workflow_path") or ""
+    repo_meta = github_get_json(f"repos/{repo}")
+    base_branch = repo_meta.get("default_branch") or "main"
+    workflow_yaml, file_sha = get_workflow_file(repo, workflow_path, base_branch)
+    if not workflow_yaml or not file_sha:
+        print(f"Gagal membaca file workflow `{workflow_path}` di branch `{base_branch}`.", file=sys.stderr)
+        return 1
+
+    patched_yaml, removed_count = apply_runner_group_patch(workflow_yaml, group_name)
+    if removed_count == 0:
+        print(f"Tidak ditemukan baris `group: {group_name}` di `{workflow_path}`.")
+        return 1
+
+    branch_name = args.branch or f"ci-doctor/fix-runner-group-run-{result['run_number']}"
+    pr_title = f"fix(ci): hapus runner group '{group_name}' yang tidak ditemukan"
+    pr_body = (
+        f"## Ringkasan Diagnosa CI Doctor\n\n"
+        f"- **Workflow:** {result['workflow_name']} (`{workflow_path}`) #{result['run_number']}\n"
+        f"- **Link run:** {result.get('html_url', '-')}\n"
+        f"- **Penyebab:** {result['explanation']}\n\n"
+        f"## Perubahan\n\n"
+        f"Menghapus {removed_count} baris `group: {group_name}` dari `{workflow_path}`.\n\n"
+        f"> PR ini dibuat secara opt-in lewat `ci_doctor.py propose-fix`."
+    )
+
+    if args.dry_run:
+        print(f"[DRY-RUN] Tidak ada perubahan yang dikirim ke {repo}.")
+        print(f"  Base branch : {base_branch}")
+        print(f"  New branch  : {branch_name}")
+        print(f"  File        : {workflow_path} ({removed_count} baris `group: {group_name}` akan dihapus)")
+        print(f"  PR Title    : {pr_title}")
+        print()
+        print(build_runner_group_diff(workflow_path, workflow_yaml, group_name))
+        return 0
+
+    ref_data = github_get_json(f"repos/{repo}/git/ref/heads/{urllib.parse.quote(base_branch, safe='')}")
+    base_sha = ref_data["object"]["sha"]
+    github_write_json(
+        "POST",
+        f"repos/{repo}/git/refs",
+        {"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+    )
+
+    encoded_path = urllib.parse.quote(workflow_path, safe="/")
+    github_write_json(
+        "PUT",
+        f"repos/{repo}/contents/{encoded_path}",
+        {
+            "message": pr_title,
+            "content": base64.b64encode(patched_yaml.encode("utf-8")).decode("ascii"),
+            "sha": file_sha,
+            "branch": branch_name,
+        },
+    )
+
+    pr_data = github_write_json(
+        "POST",
+        f"repos/{repo}/pulls",
+        {
+            "title": pr_title,
+            "head": branch_name,
+            "base": base_branch,
+            "body": pr_body,
+        },
+    )
+    print(f"PR usulan fix berhasil dibuat: {pr_data.get('html_url')}")
+    return 0
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     config_path = Path(args.config)
     state_path = Path(args.state)
@@ -894,6 +1130,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--host", default="0.0.0.0", help="Alamat bind")
     p_serve.add_argument("--port", type=int, default=8081, help="Port HTTP")
 
+    p_fix = sub.add_parser(
+        "propose-fix",
+        help="OPT-IN: buat branch & PR berisi usulan fix (tidak dijalankan oleh watch/check)",
+    )
+    p_fix.add_argument("repo", help="Format owner/repo")
+    p_fix.add_argument("--branch", default="", help="Nama branch baru (opsional)")
+    p_fix.add_argument("--dry-run", action="store_true", help="Tampilkan rencana PR tanpa menulis ke repo")
+
     return parser
 
 
@@ -901,7 +1145,7 @@ def main(argv: list[str]) -> int:
     # Kompatibel dengan pemanggilan lama: python3 ci_doctor.py [owner/repo]
     if len(argv) == 1:
         args_to_parse = ["check"]
-    elif argv[1] in ("check", "watch", "digest", "serve", "-h", "--help"):
+    elif argv[1] in ("check", "watch", "digest", "serve", "propose-fix", "-h", "--help"):
         args_to_parse = argv[1:]
     else:
         args_to_parse = ["check", argv[1]]
@@ -915,6 +1159,8 @@ def main(argv: list[str]) -> int:
             return cmd_digest(args)
         if args.command == "serve":
             return cmd_serve(args)
+        if args.command == "propose-fix":
+            return cmd_propose_fix(args)
         return cmd_check(args.repo)
     except Exception as exc:
         print(f"CI Doctor error: {exc}", file=sys.stderr)
