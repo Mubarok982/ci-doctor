@@ -333,8 +333,47 @@ def diagnose(
     return short_reason, explanation, fix
 
 
+def compute_health_score(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    """Hitung persentase run sukses & tren sederhana dari hingga 20 run terakhir."""
+    sample = [r for r in runs if r.get("conclusion")][:20]
+    total = len(sample)
+    if total == 0:
+        return {"total": 0, "success": 0, "success_pct": 0, "trend": "stabil"}
+
+    success = sum(1 for r in sample if r.get("conclusion") == "success")
+    pct = round((success / total) * 100)
+
+    trend = "stabil"
+    if total >= 4:
+        mid = total // 2
+        newer = sample[:mid]
+        older = sample[mid:]
+        newer_rate = sum(1 for r in newer if r.get("conclusion") == "success") / len(newer)
+        older_rate = sum(1 for r in older if r.get("conclusion") == "success") / len(older)
+        if newer_rate - older_rate >= 0.1:
+            trend = "membaik"
+        elif older_rate - newer_rate >= 0.1:
+            trend = "memburuk"
+
+    return {
+        "total": total,
+        "success": success,
+        "success_pct": pct,
+        "trend": trend,
+    }
+
+
+def get_health_score(repo: str) -> dict[str, Any]:
+    try:
+        data = github_get_json(f"repos/{repo}/actions/runs?status=completed&per_page=20")
+        return compute_health_score(data.get("workflow_runs") or [])
+    except RuntimeError:
+        return {"total": 0, "success": 0, "success_pct": 0, "trend": "stabil"}
+
+
 def inspect_repo(repo: str) -> dict[str, Any]:
     checked_at = now_utc_iso()
+    health = get_health_score(repo)
     data = github_get_json(f"repos/{repo}/actions/runs?conclusion=failure&per_page=5")
     runs = data.get("workflow_runs") or []
     if not runs:
@@ -343,6 +382,7 @@ def inspect_repo(repo: str) -> dict[str, Any]:
             "status": "ok",
             "checked_at": checked_at,
             "run_id": None,
+            "health": health,
             "summary": f"CI aman! Tidak ada workflow run yang gagal di {repo}.",
         }
 
@@ -401,6 +441,7 @@ def inspect_repo(repo: str) -> dict[str, Any]:
         "short_reason": short_reason,
         "explanation": explanation,
         "fix": fix,
+        "health": health,
     }
 
 
@@ -546,14 +587,26 @@ def build_digest_text(repos: list[str], state: dict[str, Any]) -> str:
             lines.append(f"- [?] {repo}: belum pernah diperiksa")
         elif info.get("status") == "ok":
             ok_count += 1
-            lines.append(f"- [OK] {repo}: CI aman")
+            health = info.get("health") or {}
+            h_txt = (
+                f" | kesehatan: {health['success_pct']}% ({health['success']}/{health['total']}, tren: {health['trend']})"
+                if health.get("total")
+                else ""
+            )
+            lines.append(f"- [OK] {repo}: CI aman{h_txt}")
         elif info.get("status") == "failure":
             fail_count += 1
             wf = info.get("workflow_name", "-")
             num = info.get("run_number", "-")
             reason = info.get("short_reason") or "gagal"
             dur = info.get("duration", "-")
-            lines.append(f"- [FAIL] {repo}: {wf} #{num} ({dur}) — {reason}")
+            health = info.get("health") or {}
+            h_txt = (
+                f" | kesehatan: {health['success_pct']}% ({health['success']}/{health['total']}, tren: {health['trend']})"
+                if health.get("total")
+                else ""
+            )
+            lines.append(f"- [FAIL] {repo}: {wf} #{num} ({dur}) — {reason}{h_txt}")
         else:
             unknown_count += 1
             lines.append(f"- [ERR] {repo}: {info.get('error', 'gagal menghubungi connector')}")
@@ -592,6 +645,20 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
             continue
 
         checked = html.escape(format_timestamp(info.get("checked_at")))
+        health = info.get("health") or {}
+        if health.get("total"):
+            h_pct = int(health.get("success_pct", 0))
+            h_ok = int(health.get("success", 0))
+            h_tot = int(health.get("total", 0))
+            h_trend = html.escape(str(health.get("trend", "stabil")))
+            health_html = (
+                f'<div class="health">'
+                f'<span>Skor kesehatan CI: <strong>{h_pct}%</strong> ({h_ok}/{h_tot} run sukses)</span>'
+                f'<span class="trend trend-{h_trend}">tren: {h_trend}</span>'
+                f'</div>'
+            )
+        else:
+            health_html = ""
         status = info.get("status")
         if status == "ok":
             ok_total += 1
@@ -605,6 +672,7 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                     </div>
                     <span class="badge ok">AMAN</span>
                   </div>
+                  {health_html}
                   <p class="meta">Terakhir dicek: {checked}</p>
                 </section>
                 """
@@ -682,6 +750,7 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                     <span class="badge fail">GAGAL</span>
                   </div>
                   <div class="reason-banner">{reason}</div>
+                  {health_html}
                   <p class="meta">Gagal: {failed_at} &middot; Dicek: {checked} &middot; Job: {job_line} {link_html}</p>
                   <div class="block">
                     <h3>Error Kunci</h3>
@@ -827,6 +896,30 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
       font-weight: 600;
       font-size: 1rem;
     }}
+    .health {{
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin: 10px 0 6px;
+      padding: 8px 12px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      font-size: 0.88rem;
+    }}
+    .trend {{
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 2px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }}
+    .trend-membaik {{ color: #86efac; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.14); }}
+    .trend-memburuk {{ color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14); }}
+    .trend-stabil {{ color: #cbd5e1; background: rgba(148, 163, 184, 0.12); }}
     .meta {{
       color: var(--muted);
       font-size: 0.85rem;
@@ -1065,16 +1158,25 @@ def cmd_propose_fix(args: argparse.Namespace) -> int:
     )
 
     encoded_path = urllib.parse.quote(workflow_path, safe="/")
-    github_write_json(
-        "PUT",
-        f"repos/{repo}/contents/{encoded_path}",
-        {
-            "message": pr_title,
-            "content": base64.b64encode(patched_yaml.encode("utf-8")).decode("ascii"),
-            "sha": file_sha,
-            "branch": branch_name,
-        },
-    )
+    try:
+        github_write_json(
+            "PUT",
+            f"repos/{repo}/contents/{encoded_path}",
+            {
+                "message": pr_title,
+                "content": base64.b64encode(patched_yaml.encode("utf-8")).decode("ascii"),
+                "sha": file_sha,
+                "branch": branch_name,
+            },
+        )
+    except RuntimeError as exc:
+        if workflow_path.startswith(".github/workflows/") and ("404" in str(exc) or "403" in str(exc)):
+            raise RuntimeError(
+                f"{exc}\n"
+                "Catatan: GitHub mewajibkan OAuth scope `workflow` untuk mengubah file di `.github/workflows/`. "
+                "Tambahkan scope `workflow` pada Sprites GitHub Connector lalu jalankan ulang `propose-fix`."
+            ) from exc
+        raise
 
     pr_data = github_write_json(
         "POST",
