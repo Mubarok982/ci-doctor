@@ -82,13 +82,17 @@ python3 ci_doctor.py propose-fix Mubarok982/data-scraping --dry-run
 python3 ci_doctor.py propose-fix Mubarok982/data-scraping
 ```
 
-## Status Notifikasi Email (Connector Gmail)
+## Dibangun untuk Fly.io Hack-mas
 
-Saat dicek lewat `sprite-env connectors find gmail`, **connector Gmail belum tersedia/terhubung** (`match: "none"`). Tidak ada kredensial email yang disimpan atau dikarang di Sprite ini.
+CI Doctor is a lightweight, zero-dependency personal CI agent that lives inside a persistent Fly.io Sprite. It connects to GitHub exclusively through the Sprites GitHub Connector gateway, so no personal access token or OAuth secret ever touches the VM filesystem or process environment. A managed Sprite HTTP service serves a live read-only status dashboard with health scores, failure history, and casual Indonesian root-cause diagnoses, while local state tracks seen failures for deduplicated monitoring and daily digests. File mutations remain strictly opt-in via `propose-fix`, keeping normal observation safe by default.
 
-Pilihan setup tanpa menyimpan token di Sprite:
-- **Gmail via Custom API connector:** buka dashboard Sprites Connectors (`type=custom_api`), isi base URL `https://gmail.googleapis.com` dengan header `Authorization: Bearer <token>`.
-- **Atau connector email bawaan yang tersedia (`available`):** **Resend**, **AgentMail**, **Nightmail**, **Bird**, atau **GapMCP**.
+## Status Notifikasi Email (Connector Gmail & AgentMail)
+
+Saat dicek lewat `sprite-env connectors find`:
+- **Gmail (`gmail`):** belum tersedia/terhubung (`match: "none"`).
+- **AgentMail (`agentmail`):** tersedia (`match: "available"`) tetapi belum dihubungkan ke Sprite ini.
+
+Tidak ada kredensial email yang disimpan atau dikarang di Sprite ini. Untuk mengaktifkan notifikasi email saat `watch` mendeteksi kegagalan baru, hubungkan **AgentMail** (atau **Resend**) lewat dashboard Sprites Connectors.
 
 ## Skrip Demo 60 Detik
 
