@@ -1,30 +1,73 @@
 # CI Doctor
 
-Personal agent untuk **Fly.io Hack-mas** yang berjalan di Sprite ini dan memakai **Sprites GitHub Connector** (tanpa token GitHub manual, tanpa header `Authorization`).
+Personal agent untuk **Fly.io Hack-mas** yang hidup di Sprite ini dan memakai **Sprites GitHub Connector** (tanpa token GitHub manual, tanpa header `Authorization`).
 
-CI Doctor mengecek workflow run GitHub Actions gagal terbaru, mengambil **annotations + job logs** lewat connector, menjelaskan penyebabnya dalam **Bahasa Indonesia santai** (maks. 5 kalimat), dan mengusulkan **fix konkret** dalam bentuk diff/konfigurasi siap pakai.
+CI Doctor memantau workflow run GitHub Actions, membaca **annotations + job logs** lewat connector, menjelaskan penyebabnya dalam **Bahasa Indonesia santai** (maks. 5 kalimat), dan mengusulkan **fix konkret** dalam bentuk diff/konfigurasi siap pakai.
 
-> **Read-only by design:** MVP ini tidak pernah membuka PR atau mengubah isi repo tanpa persetujuan eksplisit.
+> **Read-only by design:** tidak pernah membuka PR atau mengubah isi repo tanpa persetujuan eksplisit.
 
-## Cara Menjalankan
+## Instalasi
 
 Tidak butuh `pip install` atau dependensi eksternal — murni Python 3 standard library.
 
-```bash
-# Set URL Sprites GitHub Connector gateway (tanpa token manual)
-export GITHUB_GATEWAY_URL="http://sprite.internal/v1/gateway/github/<connector-id>"
+Set URL Sprites GitHub Connector gateway (diperlukan untuk mode `check`, `watch`, dan `digest --refresh`):
 
+```bash
+export GITHUB_GATEWAY_URL="http://sprite.internal/v1/gateway/github/<connector-id>"
+```
+
+Daftar repo yang dipantau diatur di `repos.txt` (satu `owner/repo` per baris, baris `#` diabaikan).
+
+## Mode Penggunaan
+
+### 1. Cek Sekali Jalan (`check`)
+
+```bash
 # Default repo (Mubarok982/data-scraping)
 python3 ci_doctor.py
 
-# Atau repo pilihan lain
+# Atau repo lain
 python3 ci_doctor.py owner/repo
 ```
 
-Kalau tidak ada workflow run yang gagal, outputnya singkat:
+Kalau tidak ada run gagal: `CI aman! Tidak ada workflow run yang gagal di owner/repo.`
 
-```text
-CI aman! Tidak ada workflow run yang gagal di owner/repo.
+### 2. Mode Pantau (`watch`)
+
+Memeriksa semua repo di `repos.txt` secara berkala, menyimpan `run_id` gagal yang sudah pernah dilihat ke `state.json`, dan **hanya melaporkan kegagalan baru**.
+
+```bash
+# Satu siklus (cocok untuk Sprite automation / demo cepat)
+python3 ci_doctor.py watch --once
+
+# Polling berkala setiap 5 menit
+python3 ci_doctor.py watch --interval 300
+```
+
+### 3. Dashboard Web (`serve`)
+
+Menyajikan halaman web sederhana (auto-refresh 60 detik) berisi status CI terakhir tiap repo, waktu pemeriksaan terakhir, diagnosa Bahasa Indonesia, dan usulan fix. Endpoint JSON tersedia di `/api/status` dan health check di `/health`.
+
+```bash
+python3 ci_doctor.py serve --port 8081
+```
+
+Di Sprite, jalankan sebagai service agar tetap hidup:
+
+```bash
+sprite-env services create ci-doctor --restart always --cmd /usr/bin/python3 --args /path/to/ci_doctor.py,serve,--port,8081 --http-port 8081
+```
+
+### 4. Ringkasan Harian (`digest`)
+
+Merangkum status semua repo yang dipantau dalam teks singkat siap kirim.
+
+```bash
+# Dari state terakhir
+python3 ci_doctor.py digest
+
+# Cek ulang dulu lalu rangkum
+python3 ci_doctor.py digest --refresh
 ```
 
 ## Contoh Output (Kasus Runner Group `server local`)
@@ -70,26 +113,14 @@ Usulan Fix (read-only, tidak mengubah repo):
 ## Arsitektur Singkat
 
 ```text
-[CLI: ci_doctor.py owner/repo]
-            │  GET (tanpa header Authorization)
-            ▼
-[Sprites GitHub Connector Gateway]
-  http://sprite.internal/v1/gateway/github/<id>
-            │  (gateway menyuntikkan kredensial)
-            ▼
-[GitHub REST API]
-  1. /repos/{repo}/actions/runs?conclusion=failure&per_page=5
-  2. /repos/{repo}/actions/runs/{run_id}/jobs
-  3. /repos/{repo}/check-runs/{job_id}/annotations
-  4. /repos/{repo}/actions/jobs/{job_id}/logs  (jika runner sempat jalan)
-  5. /repos/{repo}/contents/{workflow_path}?ref={head_sha}
-            │
-            ▼
-[Diagnosa + Generator Diff]
-  • Deteksi runner group missing / no runner / secret kosong / error log umum
-  • Ringkasan terstruktur + penjelasan Bahasa Indonesia santai + diff konkret
+[repos.txt] ──► [ci_doctor.py watch] ──(tanpa Authorization)──► [Sprites GitHub Connector]
+                        │                                                 │
+                        ▼                                                 ▼
+                  [state.json]                                    [GitHub REST API]
+                    ├──► [ci_doctor.py digest]                    runs / jobs / annotations / logs / contents
+                    └──► [ci_doctor.py serve] ──► Dashboard Web (/, /api/status, /health)
 ```
 
-Catatan penting: ketika job gagal sebelum runner sempat aktif (seperti kasus `Required runner group 'server local' not found`), endpoint `actions/jobs/{id}/logs` mengembalikan 404 (`BlobNotFound`). Karena itu CI Doctor juga selalu membaca `check-runs/{id}/annotations` agar error intinya tetap tertangkap.
+Ketika job gagal sebelum runner sempat aktif (mis. `Required runner group 'server local' not found`), endpoint `actions/jobs/{id}/logs` mengembalikan 404 (`BlobNotFound`). Karena itu CI Doctor juga selalu membaca `check-runs/{id}/annotations`.
 
-Redirect handler (`_NoAuthRedirectHandler`) memastikan header `Authorization` tidak pernah dikirim saat mengikuti redirect ke Azure Blob logs.
+`state.json` hanya menyimpan ringkasan status repo dan `run_id` yang sudah dilihat — tidak pernah menyimpan token atau URL connector.
