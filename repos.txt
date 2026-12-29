@@ -1,0 +1,3 @@
+# Daftar repo yang dipantau CI Doctor (satu repo per baris, format owner/repo).
+# Baris diawali # diabaikan.
+Mubarok982/data-scraping
