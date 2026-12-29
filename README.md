@@ -4,7 +4,7 @@ Personal agent untuk **Fly.io Hack-mas** yang hidup di Sprite ini dan memakai **
 
 CI Doctor memantau workflow run GitHub Actions, membaca **annotations + job logs** lewat connector, menjelaskan penyebabnya dalam **Bahasa Indonesia santai** (maks. 5 kalimat), dan mengusulkan **fix konkret** dalam bentuk diff/konfigurasi siap pakai.
 
-> **Read-only by design:** tidak pernah membuka PR atau mengubah isi repo tanpa persetujuan eksplisit.
+> **Read-only secara default:** mode `check`, `watch`, `digest`, dan `serve` tidak pernah mengubah repo. Pembuatan branch & PR hanya terjadi jika kamu secara eksplisit menjalankan `propose-fix`.
 
 ## Instalasi
 
@@ -69,6 +69,36 @@ python3 ci_doctor.py digest
 # Cek ulang dulu lalu rangkum
 python3 ci_doctor.py digest --refresh
 ```
+
+### 5. Usulan PR Opt-in (`propose-fix`)
+
+Membuat branch baru dan pull request berisi perbaikan otomatis dari diagnosa terakhir (saat ini mendukung kasus `Required runner group '<name>' not found` dengan menghapus baris `group:` dari workflow YAML). **Tidak pernah dijalankan oleh `check` atau `watch`.**
+
+```bash
+# Preview perubahan tanpa menulis ke GitHub
+python3 ci_doctor.py propose-fix Mubarok982/data-scraping --dry-run
+
+# Buat branch & PR secara nyata (opt-in)
+python3 ci_doctor.py propose-fix Mubarok982/data-scraping
+```
+
+## Status Notifikasi Email (Connector Gmail)
+
+Saat dicek lewat `sprite-env connectors find gmail`, **connector Gmail belum tersedia/terhubung** (`match: "none"`). Tidak ada kredensial email yang disimpan atau dikarang di Sprite ini.
+
+Pilihan setup tanpa menyimpan token di Sprite:
+- **Gmail via Custom API connector:** buka dashboard Sprites Connectors (`type=custom_api`), isi base URL `https://gmail.googleapis.com` dengan header `Authorization: Bearer <token>`.
+- **Atau connector email bawaan yang tersedia (`available`):** **Resend**, **AgentMail**, **Nightmail**, **Bird**, atau **GapMCP**.
+
+## Skrip Demo 60 Detik
+
+| Waktu | Yang Ditunjukkan | Perintah | Narasi Singkat |
+|---|---|---|---|
+| **0–10 dtk** | Kenalkan masalah & arsitektur | *(tampilkan dashboard web `/`)* | "Ini CI Doctor, personal agent di Sprite yang mantau GitHub Actions lewat Sprites Connector tanpa satu pun token manual." |
+| **10–25 dtk** | Cek kegagalan nyata | `python3 ci_doctor.py watch --once` | "Sekali jalan, dia ambil status run, annotations, dan workflow YAML. Di repo ini, job langsung gagal 2 detik karena runner group `'server local'` nggak ketemu." |
+| **25–40 dtk** | Dashboard & riwayat | *(refresh dashboard web `/` & buka `/api/status`)* | "Di dashboard langsung kelihatan status merah/hijau besar, diagnosa Bahasa Indonesia santai, diff fix siap pakai, dan riwayat kegagalan." |
+| **40–55 dtk** | Digest & PR opt-in aman | `python3 ci_doctor.py digest && python3 ci_doctor.py propose-fix Mubarok982/data-scraping --dry-run` | "Ringkasan harian siap kirim, dan kalau mau buka PR fix, tinggal panggil `propose-fix` secara eksplisit—default-nya tetap 100% read-only." |
+| **55–60 dtk** | Penutup | *(tampilkan URL repo `github.com/Mubarok982/ci-doctor`)* | "Murni Python stdlib, ringan, dan hidup terus di Sprite." |
 
 ## Contoh Output (Kasus Runner Group `server local`)
 
