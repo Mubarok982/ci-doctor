@@ -620,6 +620,27 @@ def build_digest_text(repos: list[str], state: dict[str, Any]) -> str:
     return "\n".join(header + lines)
 
 
+def _render_fix_html(fix_text: str) -> str:
+    """Render blok usulan fix dengan pewarnaan diff sederhana (HTML-escaped)."""
+    rendered_lines: list[str] = []
+    for raw in fix_text.splitlines():
+        esc = html.escape(raw)
+        if raw.startswith("---") or raw.startswith("+++"):
+            cls = "diff-file"
+        elif raw.startswith("@@"):
+            cls = "diff-hunk"
+        elif raw.startswith("-"):
+            cls = "diff-del"
+        elif raw.startswith("+"):
+            cls = "diff-add"
+        elif raw.startswith("Opsi "):
+            cls = "diff-note"
+        else:
+            cls = "diff-ctx"
+        rendered_lines.append(f'<span class="diff-line {cls}">{esc or "&nbsp;"}</span>')
+    return "\n".join(rendered_lines)
+
+
 def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
     last_watch = format_timestamp(state.get("last_watch_at")) if state.get("last_watch_at") else "Belum pernah dicek"
     history_map: dict[str, list[dict[str, Any]]] = state.get("history") or {}
@@ -635,8 +656,11 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                 f"""
                 <section class="card card-unknown">
                   <div class="card-head">
-                    <h2>{esc_repo}</h2>
-                    <span class="badge unknown">BELUM DICEK</span>
+                    <div>
+                      <h2 class="repo-title">{esc_repo}</h2>
+                      <div class="sub">Menunggu pemeriksaan pertama</div>
+                    </div>
+                    <span class="badge unknown"><span class="dot"></span>BELUM DICEK</span>
                   </div>
                   <p class="meta">Jalankan <code>python3 ci_doctor.py watch --once</code> untuk memeriksa repo ini.</p>
                 </section>
@@ -647,16 +671,28 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
         checked = html.escape(format_timestamp(info.get("checked_at")))
         health = info.get("health") or {}
         if health.get("total"):
-            h_pct = int(health.get("success_pct", 0))
+            h_pct = max(0, min(100, int(health.get("success_pct", 0))))
             h_ok = int(health.get("success", 0))
             h_tot = int(health.get("total", 0))
             h_trend = html.escape(str(health.get("trend", "stabil")))
-            health_html = (
-                f'<div class="health">'
-                f'<span>Skor kesehatan CI: <strong>{h_pct}%</strong> ({h_ok}/{h_tot} run sukses)</span>'
-                f'<span class="trend trend-{h_trend}">tren: {h_trend}</span>'
-                f'</div>'
-            )
+            ring_color = "#22c55e" if h_pct >= 80 else ("#f59e0b" if h_pct >= 40 else "#ef4444")
+            health_html = f"""
+                  <div class="health-card">
+                    <div class="health-ring" style="--pct:{h_pct}; --ring:{ring_color};">
+                      <span>{h_pct}%</span>
+                    </div>
+                    <div class="health-body">
+                      <div class="health-top">
+                        <span class="health-label">Skor Kesehatan CI</span>
+                        <span class="trend trend-{h_trend}">tren: {h_trend}</span>
+                      </div>
+                      <div class="progress-track">
+                        <div class="progress-fill" style="width:{h_pct}%; background:{ring_color};"></div>
+                      </div>
+                      <div class="health-sub">{h_ok} dari {h_tot} run terakhir sukses</div>
+                    </div>
+                  </div>
+            """
         else:
             health_html = ""
         status = info.get("status")
@@ -667,10 +703,10 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                 <section class="card card-ok">
                   <div class="card-head">
                     <div>
-                      <h2>{esc_repo}</h2>
+                      <h2 class="repo-title">{esc_repo}</h2>
                       <div class="sub">Semua workflow berjalan lancar</div>
                     </div>
-                    <span class="badge ok">AMAN</span>
+                    <span class="badge ok"><span class="dot"></span>AMAN</span>
                   </div>
                   {health_html}
                   <p class="meta">Terakhir dicek: {checked}</p>
@@ -683,8 +719,11 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                 f"""
                 <section class="card card-unknown">
                   <div class="card-head">
-                    <h2>{esc_repo}</h2>
-                    <span class="badge unknown">ERROR</span>
+                    <div>
+                      <h2 class="repo-title">{esc_repo}</h2>
+                      <div class="sub">Gagal mengambil data dari connector</div>
+                    </div>
+                    <span class="badge unknown"><span class="dot"></span>ERROR</span>
                   </div>
                   <p class="meta">Terakhir dicek: {checked}</p>
                   <p class="explanation">{err_msg}</p>
@@ -701,26 +740,30 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
             link = html.escape(str(info.get("html_url", "")))
             reason = html.escape(str(info.get("short_reason", "")))
             explanation = html.escape(str(info.get("explanation", "")))
-            fix = html.escape(str(info.get("fix", "")))
+            fix_html = _render_fix_html(str(info.get("fix", "")))
             failed_jobs = ", ".join(html.escape(str(j)) for j in (info.get("failed_jobs") or [])) or "-"
             skipped_jobs = ", ".join(html.escape(str(j)) for j in (info.get("skipped_jobs") or []))
             err_html = "".join(
-                f"<li><strong>[{html.escape(e.get('job', '-'))}]</strong> {html.escape(e.get('message', ''))}</li>"
+                f"<li><span class=\"err-job\">{html.escape(e.get('job', '-'))}</span> {html.escape(e.get('message', ''))}</li>"
                 for e in (info.get("errors") or [])
             )
             job_line = f"{failed_jobs} gagal"
             if skipped_jobs:
                 job_line += f" &middot; {skipped_jobs} skipped"
-            link_html = f'<a href="{link}" target="_blank" rel="noopener">Lihat di GitHub &rarr;</a>' if link else ""
+            link_html = (
+                f'<a class="gh-link" href="{link}" target="_blank" rel="noopener">Lihat run di GitHub &rarr;</a>'
+                if link
+                else ""
+            )
 
             repo_history = history_map.get(repo) or []
             if repo_history:
                 hist_rows = "".join(
                     f"<tr>"
-                    f"<td>#{html.escape(str(h.get('run_number', '-')))}</td>"
+                    f'<td class="mono">#{html.escape(str(h.get("run_number", "-")))}</td>'
                     f"<td>{html.escape(str(h.get('workflow_name', '-')))}</td>"
-                    f"<td>{html.escape(str(h.get('failed_at', '-')))}</td>"
-                    f"<td>{html.escape(str(h.get('duration', '-')))}</td>"
+                    f'<td class="muted-cell">{html.escape(str(h.get("failed_at", "-")))}</td>'
+                    f'<td class="mono">{html.escape(str(h.get("duration", "-")))}</td>'
                     f"<td>{html.escape(str(h.get('short_reason', '-')))}</td>"
                     f"</tr>"
                     for h in repo_history[:5]
@@ -743,26 +786,38 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
                 f"""
                 <section class="card card-fail">
                   <div class="card-head">
-                    <div>
-                      <h2>{esc_repo}</h2>
-                      <div class="sub">{wf} ({wf_path}) #{run_num} &middot; {dur}</div>
+                    <div class="card-id">
+                      <h2 class="repo-title">{esc_repo}</h2>
+                      <div class="sub">{wf} <span class="mono">({wf_path})</span> &middot; Run #{run_num} &middot; {dur}</div>
                     </div>
-                    <span class="badge fail">GAGAL</span>
+                    <span class="badge fail"><span class="dot"></span>GAGAL</span>
                   </div>
-                  <div class="reason-banner">{reason}</div>
+                  <div class="reason-banner">
+                    <span class="reason-tag">AKAR MASALAH</span>
+                    <span class="reason-text">{reason}</span>
+                  </div>
                   {health_html}
-                  <p class="meta">Gagal: {failed_at} &middot; Dicek: {checked} &middot; Job: {job_line} {link_html}</p>
+                  <div class="meta-row">
+                    <span class="meta-item">Gagal: <strong>{failed_at}</strong></span>
+                    <span class="meta-item">Dicek: <strong>{checked}</strong></span>
+                    <span class="meta-item">Job: <strong>{job_line}</strong></span>
+                    {link_html}
+                  </div>
                   <div class="block">
                     <h3>Error Kunci</h3>
                     <ul class="errors">{err_html}</ul>
                   </div>
                   <div class="block">
                     <h3>Penjelasan</h3>
-                    <p class="explanation">{explanation}</p>
+                    <div class="explain-box">
+                      <p class="explanation">{explanation}</p>
+                    </div>
                   </div>
                   <div class="block">
                     <h3>Usulan Fix <span class="readonly">read-only</span></h3>
-                    <pre><code>{fix}</code></pre>
+                    <div class="code-shell">
+                      <pre><code>{fix_html}</code></pre>
+                    </div>
                   </div>
                   {history_html}
                 </section>
@@ -780,227 +835,562 @@ def render_dashboard_html(repos: list[str], state: dict[str, Any]) -> str:
   <title>CI Doctor — Status Dashboard</title>
   <style>
     :root {{
-      --bg: #0b1120;
-      --surface: #111827;
-      --card: #1e293b;
-      --border: #334155;
+      --bg: #070b14;
+      --surface: rgba(17, 24, 39, 0.85);
+      --card: rgba(19, 28, 46, 0.92);
+      --border: rgba(148, 163, 184, 0.16);
+      --border-strong: rgba(148, 163, 184, 0.28);
       --text: #f8fafc;
       --muted: #94a3b8;
       --ok: #22c55e;
       --fail: #ef4444;
       --warn: #f59e0b;
       --accent: #38bdf8;
+      --indigo: #818cf8;
     }}
     * {{ box-sizing: border-box; }}
-    body {{
+    html, body {{
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      min-height: 100%;
+      overflow-x: hidden;
+    }}
+    body {{
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background:
+        radial-gradient(ellipse 80% 50% at 15% -5%, rgba(56, 189, 248, 0.18), transparent 60%),
+        radial-gradient(ellipse 70% 45% at 88% 0%, rgba(129, 140, 248, 0.18), transparent 55%),
+        radial-gradient(ellipse 60% 40% at 50% 100%, rgba(34, 197, 94, 0.08), transparent 60%),
+        var(--bg);
       color: var(--text);
-      line-height: 1.55;
+      line-height: 1.6;
     }}
     .wrap {{
-      max-width: 960px;
+      max-width: 1000px;
       margin: 0 auto;
-      padding: 28px 20px 48px;
+      padding: 36px 20px 56px;
     }}
     header {{
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
-      gap: 12px;
+      gap: 16px;
+      padding-bottom: 22px;
+      margin-bottom: 26px;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 16px;
-      margin-bottom: 20px;
+    }}
+    .brand {{
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      min-width: 0;
+    }}
+    .brand-icon {{
+      width: 50px;
+      height: 50px;
+      border-radius: 14px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.25), rgba(129, 140, 248, 0.25));
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      box-shadow: 0 8px 24px rgba(56, 189, 248, 0.16);
+      color: #e0f2fe;
     }}
     header h1 {{
       margin: 0;
-      font-size: 1.9rem;
-      letter-spacing: -0.02em;
+      font-size: clamp(1.75rem, 4vw, 2.3rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.1;
+      background: linear-gradient(90deg, #ffffff 0%, #bae6fd 50%, #c7d2fe 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
     }}
     header .tagline {{
-      margin: 2px 0 0;
+      margin: 4px 0 0;
       color: var(--muted);
-      font-size: 0.92rem;
+      font-size: 0.94rem;
     }}
     .stamp {{
-      font-size: 0.85rem;
-      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.84rem;
+      color: #cbd5e1;
       background: var(--surface);
-      border: 1px solid var(--border);
-      padding: 7px 14px;
+      border: 1px solid var(--border-strong);
+      padding: 8px 14px;
       border-radius: 999px;
+      white-space: nowrap;
+      backdrop-filter: blur(8px);
+    }}
+    .pulse-dot {{
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.2);
     }}
     .stats {{
       display: grid;
       grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 12px;
-      margin-bottom: 22px;
+      gap: 14px;
+      margin-bottom: 24px;
     }}
     .stat {{
+      position: relative;
+      overflow: hidden;
       background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 12px;
-      padding: 14px 16px;
+      border-radius: 16px;
+      padding: 18px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      backdrop-filter: blur(8px);
     }}
+    .stat::before {{
+      content: "";
+      position: absolute;
+      inset: 0 0 auto 0;
+      height: 3px;
+      background: linear-gradient(90deg, var(--accent), var(--indigo));
+      opacity: 0.8;
+    }}
+    .stat-ok::before {{ background: linear-gradient(90deg, #22c55e, #4ade80); }}
+    .stat-fail::before {{ background: linear-gradient(90deg, #ef4444, #f97316); }}
     .stat .label {{
       font-size: 0.78rem;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.08em;
       color: var(--muted);
+      font-weight: 600;
     }}
     .stat .val {{
-      font-size: 1.65rem;
-      font-weight: 700;
-      margin-top: 2px;
+      font-size: 2.1rem;
+      font-weight: 800;
+      line-height: 1.1;
+      margin-top: 4px;
+      letter-spacing: -0.02em;
     }}
-    .stat .val.ok {{ color: var(--ok); }}
-    .stat .val.fail {{ color: var(--fail); }}
+    .stat .val.ok {{ color: #86efac; }}
+    .stat .val.fail {{ color: #fca5a5; }}
+    .stat-icon {{
+      width: 44px;
+      height: 44px;
+      border-radius: 12px;
+      display: grid;
+      place-items: center;
+      flex-shrink: 0;
+      background: rgba(56, 189, 248, 0.12);
+      color: var(--accent);
+      border: 1px solid rgba(56, 189, 248, 0.25);
+    }}
+    .stat-ok .stat-icon {{ background: rgba(34, 197, 94, 0.12); color: #4ade80; border-color: rgba(34, 197, 94, 0.3); }}
+    .stat-fail .stat-icon {{ background: rgba(239, 68, 68, 0.14); color: #f87171; border-color: rgba(239, 68, 68, 0.35); }}
     .card {{
       background: var(--card);
       border: 1px solid var(--border);
-      border-radius: 16px;
-      padding: 22px 24px;
-      margin-bottom: 20px;
+      border-radius: 18px;
+      padding: 24px 26px;
+      margin-bottom: 22px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.28);
+      backdrop-filter: blur(10px);
     }}
-    .card-ok {{ border-left: 6px solid var(--ok); }}
-    .card-fail {{ border-left: 6px solid var(--fail); }}
-    .card-unknown {{ border-left: 6px solid var(--warn); }}
+    .card-ok {{ border-left: 5px solid var(--ok); }}
+    .card-fail {{ border-left: 5px solid var(--fail); }}
+    .card-unknown {{ border-left: 5px solid var(--warn); }}
     .card-head {{
       display: flex;
       justify-content: space-between;
-      align-items: center;
-      gap: 12px;
+      align-items: flex-start;
+      flex-wrap: wrap;
+      gap: 14px;
     }}
-    .card-head h2 {{ margin: 0; font-size: 1.35rem; }}
-    .sub {{ color: var(--muted); font-size: 0.9rem; margin-top: 2px; }}
-    .badge {{
+    .card-id {{ min-width: 0; flex: 1 1 260px; }}
+    .repo-title {{
+      margin: 0;
+      font-size: clamp(1.2rem, 2.8vw, 1.48rem);
+      font-weight: 700;
+      letter-spacing: -0.015em;
+      overflow-wrap: anywhere;
+    }}
+    .sub {{
+      color: var(--muted);
       font-size: 0.9rem;
+      margin-top: 4px;
+      overflow-wrap: anywhere;
+    }}
+    .mono {{
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.85em;
+    }}
+    .badge {{
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-size: 0.95rem;
       font-weight: 800;
-      letter-spacing: 0.08em;
-      padding: 8px 18px;
+      letter-spacing: 0.1em;
+      padding: 10px 20px;
       border-radius: 999px;
       white-space: nowrap;
+      flex-shrink: 0;
     }}
-    .badge.ok {{ background: rgba(34, 197, 94, 0.2); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.5); }}
-    .badge.fail {{ background: rgba(239, 68, 68, 0.22); color: #fecaca; border: 1px solid rgba(239, 68, 68, 0.6); }}
-    .badge.unknown {{ background: rgba(245, 158, 11, 0.2); color: #fde68a; border: 1px solid rgba(245, 158, 11, 0.5); }}
+    .badge .dot {{
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: currentColor;
+    }}
+    .badge.ok {{
+      background: rgba(34, 197, 94, 0.18);
+      color: #86efac;
+      border: 1px solid rgba(34, 197, 94, 0.55);
+      box-shadow: 0 0 24px rgba(34, 197, 94, 0.18);
+    }}
+    .badge.fail {{
+      background: rgba(239, 68, 68, 0.2);
+      color: #fecaca;
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      box-shadow: 0 0 24px rgba(239, 68, 68, 0.22);
+    }}
+    .badge.unknown {{
+      background: rgba(245, 158, 11, 0.18);
+      color: #fde68a;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+    }}
     .reason-banner {{
-      margin: 14px 0 6px;
-      padding: 10px 14px;
-      background: rgba(239, 68, 68, 0.12);
-      border: 1px solid rgba(239, 68, 68, 0.35);
-      border-radius: 10px;
+      margin: 18px 0 14px;
+      padding: 12px 16px;
+      background: linear-gradient(90deg, rgba(239, 68, 68, 0.16), rgba(249, 115, 22, 0.08));
+      border: 1px solid rgba(239, 68, 68, 0.38);
+      border-radius: 12px;
+      display: flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 10px;
+    }}
+    .reason-tag {{
+      font-size: 0.68rem;
+      font-weight: 800;
+      letter-spacing: 0.09em;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(239, 68, 68, 0.28);
+      color: #fecaca;
+    }}
+    .reason-text {{
       color: #fee2e2;
       font-weight: 600;
-      font-size: 1rem;
+      font-size: 1.02rem;
+      overflow-wrap: anywhere;
     }}
-    .health {{
+    .health-card {{
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin: 14px 0;
+      padding: 14px 16px;
+      background: rgba(11, 18, 32, 0.72);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+    }}
+    .health-ring {{
+      width: 60px;
+      height: 60px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: grid;
+      place-items: center;
+      background: conic-gradient(var(--ring) calc(var(--pct) * 1%), rgba(148, 163, 184, 0.16) 0);
+      position: relative;
+    }}
+    .health-ring::after {{
+      content: "";
+      position: absolute;
+      inset: 6px;
+      border-radius: 50%;
+      background: #0d1526;
+    }}
+    .health-ring span {{
+      position: relative;
+      z-index: 1;
+      font-size: 0.86rem;
+      font-weight: 800;
+      color: var(--text);
+    }}
+    .health-body {{ flex: 1; min-width: 0; }}
+    .health-top {{
       display: flex;
       justify-content: space-between;
       align-items: center;
       flex-wrap: wrap;
       gap: 8px;
-      margin: 10px 0 6px;
-      padding: 8px 12px;
-      background: var(--surface);
-      border: 1px solid var(--border);
-      border-radius: 10px;
+      margin-bottom: 8px;
+    }}
+    .health-label {{
       font-size: 0.88rem;
+      font-weight: 600;
+      color: #e2e8f0;
+    }}
+    .progress-track {{
+      width: 100%;
+      height: 8px;
+      border-radius: 999px;
+      background: rgba(148, 163, 184, 0.16);
+      overflow: hidden;
+    }}
+    .progress-fill {{
+      height: 100%;
+      border-radius: 999px;
+      min-width: 4px;
+      transition: width 0.4s ease;
+    }}
+    .health-sub {{
+      margin-top: 6px;
+      font-size: 0.8rem;
+      color: var(--muted);
     }}
     .trend {{
-      font-size: 0.78rem;
+      font-size: 0.74rem;
       font-weight: 700;
+      letter-spacing: 0.03em;
       padding: 2px 10px;
       border-radius: 999px;
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       color: var(--muted);
     }}
     .trend-membaik {{ color: #86efac; border-color: rgba(34, 197, 94, 0.45); background: rgba(34, 197, 94, 0.14); }}
     .trend-memburuk {{ color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); background: rgba(239, 68, 68, 0.14); }}
     .trend-stabil {{ color: #cbd5e1; background: rgba(148, 163, 184, 0.12); }}
+    .meta-row {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 18px;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin: 12px 0 4px;
+    }}
+    .meta-item strong {{ color: #cbd5e1; font-weight: 600; }}
+    .gh-link {{
+      color: var(--accent);
+      text-decoration: none;
+      font-weight: 600;
+      margin-left: auto;
+    }}
+    .gh-link:hover {{ text-decoration: underline; }}
     .meta {{
       color: var(--muted);
       font-size: 0.85rem;
-      margin: 8px 0 14px;
+      margin: 12px 0 0;
     }}
-    .meta a {{ color: var(--accent); text-decoration: none; margin-left: 6px; }}
-    .meta a:hover {{ text-decoration: underline; }}
-    .block {{ margin-top: 16px; }}
+    .block {{ margin-top: 20px; }}
     .block h3 {{
-      margin: 0 0 6px;
-      font-size: 0.82rem;
+      margin: 0 0 8px;
+      font-size: 0.78rem;
+      font-weight: 700;
       text-transform: uppercase;
-      letter-spacing: 0.06em;
+      letter-spacing: 0.09em;
       color: var(--muted);
+      display: flex;
+      align-items: center;
+      gap: 8px;
     }}
     .readonly {{
-      font-size: 0.7rem;
-      padding: 1px 6px;
-      border-radius: 4px;
-      border: 1px solid var(--border);
+      font-size: 0.68rem;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #7dd3fc;
+      background: rgba(56, 189, 248, 0.08);
       text-transform: lowercase;
-      margin-left: 6px;
+      letter-spacing: 0.02em;
     }}
     .errors {{
       margin: 0;
-      padding-left: 18px;
-      color: #fecaca;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-      font-size: 0.88rem;
+      padding: 0;
+      list-style: none;
+      display: grid;
+      gap: 8px;
     }}
-    .explanation {{ margin: 0; font-size: 0.96rem; }}
+    .errors li {{
+      background: rgba(239, 68, 68, 0.08);
+      border: 1px solid rgba(239, 68, 68, 0.25);
+      border-radius: 10px;
+      padding: 10px 12px;
+      color: #fecaca;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 0.86rem;
+      overflow-wrap: anywhere;
+    }}
+    .err-job {{
+      display: inline-block;
+      margin-right: 6px;
+      padding: 1px 6px;
+      border-radius: 5px;
+      background: rgba(239, 68, 68, 0.25);
+      color: #fee2e2;
+      font-weight: 700;
+      font-size: 0.78rem;
+    }}
+    .explain-box {{
+      background: rgba(15, 23, 42, 0.65);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+    }}
+    .explanation {{
+      margin: 0;
+      font-size: 0.98rem;
+      line-height: 1.65;
+      color: #e2e8f0;
+      overflow-wrap: break-word;
+    }}
+    .code-shell {{
+      background: #090f1d;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      overflow: hidden;
+    }}
     pre {{
       margin: 0;
-      background: #0b1220;
-      border: 1px solid var(--border);
-      border-radius: 10px;
-      padding: 14px;
+      padding: 14px 0;
       overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
       font-size: 0.84rem;
-      line-height: 1.45;
+      line-height: 1.55;
       color: #e2e8f0;
     }}
-    .table-wrap {{ overflow-x: auto; }}
+    pre code {{ display: block; min-width: max-content; }}
+    .diff-line {{ display: block; padding: 0 16px; }}
+    .diff-del {{ background: rgba(239, 68, 68, 0.16); color: #fca5a5; }}
+    .diff-add {{ background: rgba(34, 197, 94, 0.16); color: #86efac; }}
+    .diff-hunk {{ background: rgba(56, 189, 248, 0.1); color: #7dd3fc; font-weight: 600; }}
+    .diff-file {{ color: #94a3b8; font-weight: 700; }}
+    .diff-note {{ color: #c7d2fe; font-weight: 600; }}
+    .diff-ctx {{ color: #cbd5e1; }}
+    .table-wrap {{
+      overflow-x: auto;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: rgba(11, 18, 32, 0.6);
+    }}
     table {{
       width: 100%;
       border-collapse: collapse;
-      font-size: 0.84rem;
+      font-size: 0.85rem;
+      min-width: 560px;
     }}
     th, td {{
       text-align: left;
-      padding: 8px 10px;
+      padding: 10px 14px;
       border-bottom: 1px solid var(--border);
+      vertical-align: top;
     }}
-    th {{ color: var(--muted); font-weight: 600; }}
+    tbody tr:last-child td {{ border-bottom: none; }}
+    tbody tr:hover {{ background: rgba(56, 189, 248, 0.05); }}
+    th {{
+      color: var(--muted);
+      font-weight: 700;
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      background: rgba(15, 23, 42, 0.7);
+    }}
+    .muted-cell {{ color: var(--muted); white-space: nowrap; }}
     footer {{
       margin-top: 28px;
+      padding-top: 16px;
+      border-top: 1px solid var(--border);
       color: var(--muted);
-      font-size: 0.82rem;
+      font-size: 0.8rem;
       text-align: center;
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 6px 14px;
     }}
-    @media (max-width: 600px) {{
-      .stats {{ grid-template-columns: 1fr; }}
+    footer code {{
+      color: #bae6fd;
+      background: rgba(56, 189, 248, 0.1);
+      padding: 1px 6px;
+      border-radius: 5px;
+    }}
+    @media (max-width: 640px) {{
+      .wrap {{ padding: 20px 14px 40px; }}
+      .stats {{ grid-template-columns: 1fr; gap: 10px; }}
+      .card {{ padding: 18px 16px; border-radius: 14px; }}
+      .badge {{ font-size: 0.84rem; padding: 7px 14px; }}
+      .gh-link {{ margin-left: 0; }}
+      .stamp {{ white-space: normal; }}
     }}
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
-      <div>
-        <h1>CI Doctor</h1>
-        <p class="tagline">Personal agent read-only untuk memantau GitHub Actions lewat Sprites Connector</p>
+      <div class="brand">
+        <div class="brand-icon" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
+          </svg>
+        </div>
+        <div>
+          <h1>CI Doctor</h1>
+          <p class="tagline">Personal agent di Sprite untuk memantau &amp; mendiagnosa GitHub Actions secara read-only</p>
+        </div>
       </div>
-      <div class="stamp">Dicek terakhir: {esc_last_watch}</div>
+      <div class="stamp"><span class="pulse-dot"></span>Dicek terakhir: {esc_last_watch}</div>
     </header>
     <div class="stats">
-      <div class="stat"><div class="label">Total Repo</div><div class="val">{len(repos)}</div></div>
-      <div class="stat"><div class="label">CI Aman</div><div class="val ok">{ok_total}</div></div>
-      <div class="stat"><div class="label">CI Gagal</div><div class="val fail">{fail_total}</div></div>
+      <div class="stat">
+        <div>
+          <div class="label">Total Repo</div>
+          <div class="val">{len(repos)}</div>
+        </div>
+        <div class="stat-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+          </svg>
+        </div>
+      </div>
+      <div class="stat stat-ok">
+        <div>
+          <div class="label">CI Aman</div>
+          <div class="val ok">{ok_total}</div>
+        </div>
+        <div class="stat-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>
+          </svg>
+        </div>
+      </div>
+      <div class="stat stat-fail">
+        <div>
+          <div class="label">CI Gagal</div>
+          <div class="val fail">{fail_total}</div>
+        </div>
+        <div class="stat-icon" aria-hidden="true">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/>
+          </svg>
+        </div>
+      </div>
     </div>
     {cards_html}
-    <footer>Auto-refresh setiap 60 detik &middot; JSON: <code>/api/status</code> &middot; Read-only, tanpa token manual</footer>
+    <footer>
+      <span>Auto-refresh setiap 60 detik</span>
+      <span>&middot;</span>
+      <span>JSON: <code>/api/status</code></span>
+      <span>&middot;</span>
+      <span>Read-only, tanpa token manual</span>
+    </footer>
   </div>
 </body>
 </html>
