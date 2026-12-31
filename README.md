@@ -90,9 +90,9 @@ CI Doctor is a lightweight, zero-dependency personal CI agent that lives inside 
 
 Saat dicek lewat `sprite-env connectors find`:
 - **Gmail (`gmail`):** belum tersedia/terhubung (`match: "none"`).
-- **AgentMail (`agentmail`):** tersedia (`match: "available"`) tetapi belum dihubungkan ke Sprite ini.
+- **AgentMail (`agentmail`):** **sudah terhubung (`match: "connected"`)** dan lolos uji kirim email tes lewat Sprites AgentMail Connector gateway (tanpa API key di dalam Sprite).
 
-Tidak ada kredensial email yang disimpan atau dikarang di Sprite ini. Untuk mengaktifkan notifikasi email saat `watch` mendeteksi kegagalan baru, hubungkan **AgentMail** (atau **Resend**) lewat dashboard Sprites Connectors.
+Untuk mengaktifkan notifikasi email di env lokal, set `AGENTMAIL_GATEWAY_URL`, `AGENTMAIL_INBOX_ID`, dan `ALERT_EMAIL_TO` (tanpa menyimpan kredensial di repo).
 
 ## Skrip Demo 60 Detik
 
